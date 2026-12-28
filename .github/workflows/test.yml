@@ -30,7 +30,7 @@ jobs:
   main:
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
         # Make sure to run mypyc compiled unit tests for both
@@ -161,7 +161,7 @@ jobs:
       MYPY_FORCE_COLOR: 1
       MYPY_FORCE_TERMINAL_WIDTH: 200
       # Pytest
-      PYTEST_ADDOPTS: --color=yes
+      PYTEST_ADDOPTS: --color=yes -x
 
     steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -253,7 +253,7 @@ jobs:
       MYPY_FORCE_COLOR: 1
       MYPY_FORCE_TERMINAL_WIDTH: 200
       # Pytest
-      PYTEST_ADDOPTS: --color=yes
+      PYTEST_ADDOPTS: --color=yes -x
       CXX: i686-linux-gnu-g++
       CC: i686-linux-gnu-gcc
     steps:
