@@ -285,3 +285,24 @@ print("second")
 [out]
 first
 second
+
+[case testDelImportedOverload]
+from helper import convert
+
+del convert
+
+[file helper.pyi]
+from typing import overload
+
+@overload
+def convert(x: int) -> str: ...
+@overload
+def convert(x: str) -> int: ...
+
+[file helper.py]
+def convert(x):
+    return x
+
+[file driver.py]
+import native
+assert not hasattr(native, "convert")

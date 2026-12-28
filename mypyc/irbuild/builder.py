@@ -833,6 +833,12 @@ class IRBuilder:
         if line == -1:
             line = lvalue.line
         if isinstance(lvalue, NameExpr):
+            # Global names use the module dictionary, even for stub-only overloads.
+            if lvalue.kind == GDEF:
+                globals_dict = self.load_globals_dict()
+                name = self.load_str(lvalue.name, line)
+                return AssignmentTargetIndex(globals_dict, name)
+
             # Use the concrete implementation as the symbol-table key for
             # decorated and overloaded functions.
             symbol = lvalue.node
@@ -873,10 +879,6 @@ class IRBuilder:
                 else:
                     # Assign to a previously defined variable.
                     return self.lookup(symbol)
-            elif lvalue.kind == GDEF:
-                globals_dict = self.load_globals_dict()
-                name = self.load_str(lvalue.name, line)
-                return AssignmentTargetIndex(globals_dict, name)
             else:
                 assert False, lvalue.kind
         elif isinstance(lvalue, IndexExpr):
