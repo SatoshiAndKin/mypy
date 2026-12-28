@@ -27,6 +27,7 @@ from mypy.nodes import (
     DictionaryComprehension,
     Expression,
     FuncDef,
+    FuncItem,
     GeneratorExpr,
     IndexExpr,
     IntExpr,
@@ -68,14 +69,15 @@ from mypy.util import module_prefix, split_target
 from mypy.visitor import ExpressionVisitor, StatementVisitor
 from mypyc.common import (
     BITMAP_BITS,
-    EXT_SUFFIX,
     GENERATOR_ATTRIBUTE_PREFIX,
-    IS_FREE_THREADED,
     KEEP_ALIVE_SHORT_LIVED,
     KEEP_ALIVE_WHOLE_EXPRESSION,
-    MODULE_PREFIX,
     SELF_NAME,
-    TEMP_ATTR_NAME,
+    generator_frame_attribute_prefix,
+    module_exec_name,
+    module_import_state_name,
+    module_init_only_name,
+    module_lock_api_name,
     shared_lib_name,
 )
 from mypyc.crash import catch_errors
@@ -117,7 +119,6 @@ from mypyc.ir.rtypes import (
     RVec,
     bitmap_rprimitive,
     bool_rprimitive,
-    bytes_rprimitive,
     c_pointer_rprimitive,
     c_pyssize_t_rprimitive,
     dict_rprimitive,
@@ -152,11 +153,11 @@ from mypyc.irbuild.targets import (
     AssignmentTargetRegister,
     AssignmentTargetTuple,
 )
-from mypyc.irbuild.util import bytes_from_str, is_constant
+from mypyc.irbuild.util import bytes_from_str, get_func_def, is_constant
 from mypyc.irbuild.vec import vec_set_item
-from mypyc.namegen import exported_name
 from mypyc.options import CompilerOptions
 from mypyc.primitives.dict_ops import dict_get_item_op, dict_set_item_op
+from mypyc.primitives.exc_ops import no_err_occurred_op
 from mypyc.primitives.generic_ops import iter_op, next_op, py_setattr_op
 from mypyc.primitives.list_ops import (
     list_get_item_int64_op,
@@ -167,7 +168,10 @@ from mypyc.primitives.list_ops import (
 from mypyc.primitives.misc_ops import (
     check_unpack_count_op,
     get_module_dict_op,
+    import_cache_get_for_import_op,
+    import_cache_replace_for_import_op,
     import_op,
+    native_import_is_initialized_op,
     native_import_op,
 )
 from mypyc.primitives.registry import CFunctionDescription, function_ops
@@ -246,14 +250,13 @@ class IRBuilder:
         self.classes: list[ClassIR] = []
         self.final_names: list[tuple[str, RType]] = []
         self.type_var_names: list[str] = []
-        self.callable_class_names: set[str] = set()
+        # Names of generated classes (callable and environment classes), used to
+        # keep the names unique within the module
+        self.generated_class_names: set[str] = set()
         self.options = options
 
-        # These variables keep track of the number of lambdas, implicit indices, and implicit
-        # iterators instantiated so we avoid name conflicts. The indices and iterators are
-        # instantiated from for-loops.
+        # Keep track of the number of lambdas instantiated so we avoid name conflicts.
         self.lambda_counter = 0
-        self.temp_counter = 0
 
         # These variables are populated from the first-pass PreBuildVisitor.
         self.free_variables = pbv.free_variables
@@ -263,6 +266,7 @@ class IRBuilder:
         self.fdefs_to_decorators = pbv.funcs_to_decorators
         self.module_import_groups = pbv.module_import_groups
         self.comprehension_to_fitem = pbv.comprehension_to_fitem
+        self.deleted_vars = pbv.deleted_vars
 
         self.singledispatch_impls = singledispatch_impls
 
@@ -315,6 +319,27 @@ class IRBuilder:
         self.globals_lookup_module: str | None = None
 
     # High-level control
+
+    def unique_class_name(self, base_name: str) -> str:
+        """Return a unique name for a generated class, based on base_name.
+
+        We allow multiple definitions of a nested function with the same name,
+        since this is valid in if-else blocks. Example:
+
+            if True:
+                def foo():          ---->    foo_obj()
+                    return True
+            else:
+                def foo():          ---->    foo_obj_0()
+                    return False
+        """
+        name = base_name
+        count = 0
+        while name in self.generated_class_names:
+            name = f"{base_name}_{count}"
+            count += 1
+        self.generated_class_names.add(name)
+        return name
 
     def set_module(self, module_name: str, module_path: str) -> None:
         """Set the name and path of the current module.
@@ -487,8 +512,10 @@ class IRBuilder:
     ) -> Value:
         return self.builder.primitive_op(desc, args, line, result_type)
 
-    def int_op(self, type: RType, lhs: Value, rhs: Value, op: int, line: int) -> Value:
-        return self.builder.int_op(type, lhs, rhs, op, line)
+    def int_op(
+        self, type: RType, lhs: Value, rhs: Value, op: int, line: int, *, no_overflow: bool = False
+    ) -> Value:
+        return self.builder.int_op(type, lhs, rhs, op, line, no_overflow=no_overflow)
 
     def compare_tuples(self, lhs: Value, rhs: Value, op: str, line: int) -> Value:
         return self.builder.compare_tuples(lhs, rhs, op, line)
@@ -519,28 +546,63 @@ class IRBuilder:
         # doesn't cause contention.
         self.builder.set_immortal_if_free_threaded(val, line)
 
-    def gen_import(self, module: str, line: int) -> None:
+    def gen_import(self, module: str, line: int) -> Value | None:
+        """Import a module and return it for a same-group native import."""
         self.imports[module] = None
 
         needs_import, out = BasicBlock(), BasicBlock()
-        self.check_if_module_loaded(module, line, needs_import, out)
+        module_static = LoadStatic(object_rprimitive, module, namespace=NAMESPACE_MODULE)
+        module_cache = self.add(LoadAddress(c_pointer_rprimitive, module_static))
+        is_native_module = self.is_native_module(module)
+        group_name = self.mapper.group_map.get(self.module_name)
+        is_same_group_native = is_native_module and self.mapper.group_map.get(module) == group_name
+        module_id: Value | None = None
+        import_state: Value | None = None
+        module_lock_api: Value | None = None
+        if is_same_group_native:
+            import_state = self.add(
+                LoadAddress(c_pointer_rprimitive, module_import_state_name(module))
+            )
+            if group_name is not None:
+                module_lock_api = self.add(
+                    LoadGlobal(c_pointer_rprimitive, module_lock_api_name(group_name))
+                )
+            else:
+                module_lock_api = Integer(0, c_pointer_rprimitive)
+        else:
+            module_id = self.load_str(module, line)
+        already_loaded = BasicBlock() if is_same_group_native else out
+        self.check_if_module_loaded(
+            module_id, module_cache, line, needs_import, already_loaded, import_state
+        )
+
+        result: Register | None = None
+        if is_same_group_native:
+            # Preserve the module returned by the native import. In particular,
+            # don't look it up again in sys.modules after a circular import:
+            # importlib temporarily removes a module there during finalization.
+            result = Register(object_rprimitive, line=line)
+            self.activate_block(already_loaded)
+            self.add(Assign(result, self.get_module(module, line), line))
+            self.goto(out)
 
         self.activate_block(needs_import)
-        if self.is_native_module(module) and self.is_same_group_module(module):
+        if is_same_group_native:
+            assert import_state is not None
+            assert module_lock_api is not None
             # Use custom import machinery for native-to-native imports in the same group
             init_only_func = self.add(
-                LoadGlobal(c_pointer_rprimitive, f"CPyInitOnly_{exported_name(module)}")
+                LoadGlobal(c_pointer_rprimitive, module_init_only_name(module))
             )
-            exec_func = self.add(
-                LoadGlobal(c_pointer_rprimitive, f"CPyExec_{exported_name(module)}")
-            )
-            module_static = self.add(
+            exec_func = self.add(LoadGlobal(c_pointer_rprimitive, module_exec_name(module)))
+            module_internal_static = self.add(
                 LoadAddress(
                     object_pointer_rprimitive,
-                    f"{MODULE_PREFIX}{exported_name(module + '__internal')}",
+                    LoadStatic(
+                        object_rprimitive, module + "__internal", namespace=NAMESPACE_MODULE
+                    ),
                 )
             )
-            group_name = self.mapper.group_map.get(self.module_name)
             if group_name is not None:
                 shared_lib_mod_name = shared_lib_name(group_name)
                 mod_dict = self.call_c(get_module_dict_op, [], line)
@@ -550,7 +612,7 @@ class IRBuilder:
                 shared_lib_file = self.py_get_attr(shared_lib_obj, "__file__", line)
             else:
                 shared_lib_file = self.none_object(line)
-            ext_suffix = self.load_str(EXT_SUFFIX, line)
+            ext_suffix = self.load_str(self.options.target_python.ext_suffix, line)
             is_pkg = self.is_package_module(module)
             value = self.call_c(
                 native_import_op,
@@ -558,32 +620,54 @@ class IRBuilder:
                     self.load_str(module, line),
                     init_only_func,
                     exec_func,
-                    module_static,
+                    module_internal_static,
+                    module_cache,
+                    import_state,
+                    module_lock_api,
                     shared_lib_file,
                     ext_suffix,
                     Integer(1 if is_pkg else 0, c_pyssize_t_rprimitive),
                 ],
                 line,
             )
+            assert result is not None
+            self.add(Assign(result, value, line))
         else:
             # Import using generic Python C API
-            value = self.call_c(import_op, [self.load_str(module, line)], line)
-        self.add(InitStatic(value, module, namespace=NAMESPACE_MODULE))
+            assert module_id is not None
+            value = self.call_c(import_op, [module_id], line)
+        if not is_same_group_native:
+            self.call_c(import_cache_replace_for_import_op, [module_cache, value], line)
         self.goto_and_activate(out)
+        return result
 
     def check_if_module_loaded(
-        self, id: str, line: int, needs_import: BasicBlock, out: BasicBlock
+        self,
+        module_id: Value | None,
+        module_cache: Value,
+        line: int,
+        needs_import: BasicBlock,
+        out: BasicBlock,
+        import_state: Value | None = None,
     ) -> None:
-        """Generate code that checks if the module `id` has been loaded yet.
+        """Generate code that checks if a module cache has been populated.
 
         Arguments:
-            id: name of module to check if imported
+            module_id: module name used to validate a generic import cache
+            module_cache: address of the module cache to check
             line: line number that the import occurs on
             needs_import: the BasicBlock that is run if the module has not been loaded yet
             out: the BasicBlock that is run if the module has already been loaded"""
-        first_load = self.load_module(id)
-        comparison = self.translate_is_op(first_load, self.none_object(line), "is not", line)
-        self.add_bool_branch(comparison, out, needs_import)
+        if import_state is None:
+            assert module_id is not None
+            first_load = self.call_c(
+                import_cache_get_for_import_op, [module_cache, module_id], line
+            )
+            comparison = self.translate_is_op(first_load, self.none_object(line), "is not", line)
+            self.add_bool_branch(comparison, out, needs_import)
+        else:
+            initialized = self.call_c(native_import_is_initialized_op, [import_state], line)
+            self.add_bool_branch(initialized, out, needs_import)
 
     def get_module(self, module: str, line: int) -> Value:
         # Python 3.7 has a nice 'PyImport_GetModule' function that we can't use :(
@@ -599,8 +683,8 @@ class IRBuilder:
 
         Import the module if needed.
         """
-        self.gen_import(module, line)
-        module_obj = self.get_module(module, line)
+        imported = self.gen_import(module, line)
+        module_obj = imported if imported is not None else self.get_module(module, line)
         return self.py_get_attr(module_obj, attr, line)
 
     def assign_if_null(self, target: Register, get_val: Callable[[], Value], line: int) -> None:
@@ -749,11 +833,11 @@ class IRBuilder:
         if line == -1:
             line = lvalue.line
         if isinstance(lvalue, NameExpr):
-            # If we are visiting a decorator, then the SymbolNode we really want to be looking at
-            # is the function that is decorated, not the entire Decorator node itself.
+            # Use the concrete implementation as the symbol-table key for
+            # decorated and overloaded functions.
             symbol = lvalue.node
-            if isinstance(symbol, Decorator):
-                symbol = symbol.func
+            if isinstance(symbol, Decorator | OverloadedFuncDef):
+                symbol = get_func_def(symbol)
             if symbol is None:
                 # Semantic analyzer doesn't create ad-hoc Vars for special forms.
                 assert lvalue.is_special_form
@@ -766,21 +850,25 @@ class IRBuilder:
                         reg_type = self.type_to_rtype(symbol.type)
                     else:
                         reg_type = self.node_type(lvalue)
-                    # If the function is a generator function, then first define a new variable
-                    # in the current function's environment class. Next, define a target that
-                    # refers to the newly defined variable in that environment class. Add the
-                    # target to the table containing class environment variables, as well as the
-                    # current environment.
-                    if self.fn_info.is_generator or self.fn_info.is_coroutine:
-                        return self.add_var_to_env_class(
-                            symbol,
-                            reg_type,
-                            self.fn_info.generator_class,
-                            reassign=False,
-                            prefix=GENERATOR_ATTRIBUTE_PREFIX,
+                    # A deleted error-overlap value needs a definedness bitmap. Other generator
+                    # locals start in registers and are promoted later if they cross a yield.
+                    if (
+                        self.fn_info.is_generator
+                        and reg_type.error_overlap
+                        and symbol in self.deleted_vars
+                    ):
+                        if self.is_captured_by_nested_func(symbol):
+                            return self.add_var_to_env_class(
+                                symbol,
+                                reg_type,
+                                self.fn_info.generator_class,
+                                reassign=False,
+                                prefix=GENERATOR_ATTRIBUTE_PREFIX,
+                            )
+                        return self.add_var_to_generator_frame(
+                            symbol, reg_type, self.fn_info.generator_class.self_reg, reassign=False
                         )
 
-                    # Otherwise define a new local variable.
                     return self.add_local_reg(symbol, reg_type)
                 else:
                     # Assign to a previously defined variable.
@@ -856,11 +944,6 @@ class IRBuilder:
 
         assert False, "Unsupported lvalue: %r" % target
 
-    def read_nullable_attr(self, obj: Value, attr: str, line: int = -1) -> Value:
-        """Read an attribute that might have an error value without raising AttributeError."""
-        assert isinstance(obj.type, RInstance) and obj.type.class_ir.is_ext_class
-        return self.add(GetAttr(obj, attr, line, allow_error_value=True))
-
     def assign(self, target: Register | AssignmentTarget, rvalue_reg: Value, line: int) -> None:
         if isinstance(target, Register):
             self.add(Assign(target, self.coerce_rvalue(rvalue_reg, target.type, line), line))
@@ -869,11 +952,12 @@ class IRBuilder:
             self.add(Assign(target.register, rvalue_reg, line))
         elif isinstance(target, AssignmentTargetAttr):
             if isinstance(target.obj_type, RInstance):
-                setattr = target.obj_type.class_ir.get_method("__setattr__")
-                if setattr:
+                # Look at the method declarations, since the method bodies are added as
+                # they are compiled, and "__setattr__" may be compiled after this.
+                if target.obj_type.class_ir.has_method("__setattr__"):
                     key = self.load_str(target.attr, line)
                     boxed_reg = self.builder.box(rvalue_reg)
-                    call = MethodCall(target.obj, setattr.name, [key, boxed_reg], line)
+                    call = MethodCall(target.obj, "__setattr__", [key, boxed_reg], line)
                     self.add(call)
                 else:
                     rvalue_reg = self.coerce_rvalue(rvalue_reg, target.type, line)
@@ -933,7 +1017,7 @@ class IRBuilder:
             index: Value
             if is_list_rprimitive(rvalue.type):
                 index = Integer(i, c_pyssize_t_rprimitive)
-                if not IS_FREE_THREADED:
+                if not self.options.target_python.free_threaded:
                     item_value = self.primitive_op(list_get_item_unsafe_op, [rvalue, index], line)
                 else:
                     item_value = self.primitive_op(list_get_item_int64_op, [rvalue, index], line)
@@ -958,6 +1042,7 @@ class IRBuilder:
         self.add(Branch(ritem, error_block, ok_block, Branch.IS_ERROR))
 
         self.activate_block(error_block)
+        self.call_c(no_err_occurred_op, [], line)
         self.add(
             RaiseStandardError(RaiseStandardError.VALUE_ERROR, "not enough values to unpack", line)
         )
@@ -974,13 +1059,18 @@ class IRBuilder:
         # This may be the whole lvalue list if there is no starred value
         split_idx = target.star_idx if target.star_idx is not None else len(target.items)
 
-        # Assign values before the first starred value
-        for litem in target.items[:split_idx]:
+        # Get all the values before assigning anything, to match Python evaluation order
+        values = []
+
+        # Get values before the first starred value
+        for _ in range(split_idx):
             ritem = self.call_c(next_op, [iterator], line)
             error_block, ok_block = BasicBlock(), BasicBlock()
             self.add(Branch(ritem, error_block, ok_block, Branch.IS_ERROR))
 
             self.activate_block(error_block)
+            # PyIter_Next returns NULL also if the iterator raised an exception
+            self.call_c(no_err_occurred_op, [], line)
             self.add(
                 RaiseStandardError(
                     RaiseStandardError.VALUE_ERROR, "not enough values to unpack", line
@@ -990,9 +1080,9 @@ class IRBuilder:
 
             self.activate_block(ok_block)
 
-            self.assign(litem, ritem, line)
+            values.append(ritem)
 
-        # Assign the starred value and all values after it
+        # Get the starred value and all values after it
         if target.star_idx is not None:
             post_star_vals = target.items[split_idx + 1 :]
             iter_list = self.primitive_op(to_list, [iterator], line)
@@ -1013,12 +1103,11 @@ class IRBuilder:
 
             self.activate_block(ok_block)
 
-            for litem in reversed(post_star_vals):
-                ritem = self.primitive_op(list_pop_last, [iter_list], line)
-                self.assign(litem, ritem, line)
-
-            # Assign the starred value
-            self.assign(target.items[target.star_idx], iter_list, line)
+            post_star_values = [
+                self.primitive_op(list_pop_last, [iter_list], line) for _ in post_star_vals
+            ]
+            values.append(iter_list)
+            values.extend(reversed(post_star_values))
 
         # There is no starred value, so check if there are extra values in rhs that
         # have not been assigned.
@@ -1036,6 +1125,10 @@ class IRBuilder:
             self.add(Unreachable())
 
             self.activate_block(ok_block)
+            self.call_c(no_err_occurred_op, [], line)
+
+        for litem, ritem in zip(target.items, values):
+            self.assign(litem, ritem, line)
 
     def push_loop_stack(self, continue_block: BasicBlock, break_block: BasicBlock) -> None:
         self.nonlocal_control.append(
@@ -1045,47 +1138,8 @@ class IRBuilder:
     def pop_loop_stack(self) -> None:
         self.nonlocal_control.pop()
 
-    def make_spill_target(self, type: RType) -> AssignmentTarget:
-        """Moves a given Value instance into the private generator frame."""
-        frame = self.fn_info.generator_class
-        # Generator classes for overriding methods can inherit from one another. Include the
-        # module-qualified owning class name so unrelated helper spills don't alias an inherited
-        # struct field.
-        name = f"{TEMP_ATTR_NAME}1_{exported_name(frame.ir.fullname)}_{self.temp_counter}"
-        self.temp_counter += 1
-        target = self.add_var_to_class(Var(name), type, frame.ir, frame.self_reg)
-        return target
-
-    def spill(self, value: Value) -> AssignmentTarget:
-        """Moves a given Value instance into the private generator frame."""
-        target = self.make_spill_target(value.type)
-        # Shouldn't be able to fail
-        self.assign(target, value, NO_TRACEBACK_LINE_NO)
-        return target
-
-    def maybe_spill(self, value: Value) -> Value | AssignmentTarget:
-        """
-        Moves a given Value instance into the private frame for generator functions. For
-        non-generator functions, leaves the Value instance as it is.
-
-        Returns an AssignmentTarget associated with the Value for generator functions and the
-        original Value itself for non-generator functions.
-        """
-        if self.fn_info.is_generator:
-            return self.spill(value)
-        return value
-
-    def maybe_spill_assignable(self, value: Value) -> Register | AssignmentTarget:
-        """
-        Moves a given Value instance into the private frame for generator functions. For
-        non-generator functions, allocate a temporary Register.
-
-        Returns an AssignmentTarget associated with the Value for generator functions and an
-        assignable Register for non-generator functions.
-        """
-        if self.fn_info.is_generator:
-            return self.spill(value)
-
+    def ensure_register(self, value: Value) -> Register:
+        """Return an assignable register containing a value."""
         if isinstance(value, Register):
             return value
 
@@ -1111,7 +1165,8 @@ class IRBuilder:
             if target_type.type.fullname == "builtins.str":
                 return str_rprimitive
             elif target_type.type.fullname == "builtins.bytes":
-                return bytes_rprimitive
+                # Items of bytes objects are ints
+                return int_rprimitive
             try:
                 return self.type_to_rtype(target_type.args[0])
             except IndexError:
@@ -1229,6 +1284,14 @@ class IRBuilder:
         """Is a type something other than just a class we've created?"""
         return typ.is_named_tuple or typ.is_newtype or typ.typeddict_type is not None
 
+    def is_decorated_class(self, typ: TypeInfo) -> bool:
+        """Might a class decorator have replaced the class with another object?
+
+        The name of the class then refers to the decorated object, not to the class.
+        """
+        ir = self.mapper.type_to_ir.get(typ)
+        return ir is not None and ir.is_decorated
+
     def get_final_ref(self, expr: MemberExpr) -> tuple[str, Var, bool] | None:
         """Check if `expr` is a final class, module or instance attribute.
 
@@ -1325,7 +1388,15 @@ class IRBuilder:
         return sym.node
 
     def emit_load_final(
-        self, final_var: Var, fullname: str, name: str, native: bool, typ: Type, line: int
+        self,
+        final_var: Var,
+        fullname: str,
+        name: str,
+        typ: Type,
+        line: int,
+        *,
+        is_native: bool,
+        is_local: bool,
     ) -> Value | None:
         """Emit code for loading value of a final name (if possible).
 
@@ -1333,13 +1404,17 @@ class IRBuilder:
             final_var: Var corresponding to the final name
             fullname: its qualified name
             name: shorter name to show in errors
-            native: whether the name was defined in a compiled module
             typ: its type
             line: line number where loading occurs
+            is_native: whether the name was defined in a compiled module
+            is_local: whether the name is a local variable
         """
         if final_var.final_value is not None:  # this is safe even for non-native names
             return self.load_literal_value(final_var.final_value, line)
-        elif native and module_prefix(self.graph, fullname):
+        elif is_native and not is_local and module_prefix(self.graph, fullname):
+            # A local final variable isn't stored in a static (its fullname is just the
+            # bare name, which could also be the name of a module), but a literal value
+            # was already handled above
             return self.load_final_static(fullname, self.mapper.type_to_rtype(typ), line, name)
         else:
             return None
@@ -1472,6 +1547,16 @@ class IRBuilder:
         self.fn_info = self.fn_infos[-1]
         return builder.args, runtime_args, builder.blocks, ret_type, fn_info
 
+    @property
+    def code_fn_info(self) -> FuncInfo:
+        """Return info about the function whose code is being generated.
+
+        This is fn_info, except in a comprehension scope, which is generated inline in the
+        enclosing function. Use this for state related to the generated code, such as the
+        generator class of a coroutine, and fn_info for name binding.
+        """
+        return next(info for info in reversed(self.fn_infos) if not info.is_comprehension_scope)
+
     @contextmanager
     def enter_scope(self, fn_info: FuncInfo) -> Iterator[None]:
         """Push a lightweight scope for comprehensions.
@@ -1489,8 +1574,9 @@ class IRBuilder:
         self.runtime_args.append([])
         self.fn_info = fn_info
         self.fn_infos.append(self.fn_info)
-        self.ret_types.append(none_rprimitive)
-        self.nonlocal_control.append(BaseNonlocalControl())
+        # Yields (from await) and nonlocal control flow belong to the enclosing function.
+        self.ret_types.append(self.ret_types[-1])
+        self.nonlocal_control.append(self.nonlocal_control[-1])
         try:
             yield
         finally:
@@ -1648,6 +1734,44 @@ class IRBuilder:
             prefix=prefix,
         )
 
+    def is_free_variable_in_nested_func(self, fitem: FuncItem, symbol: SymbolNode) -> bool:
+        for nested in self.encapsulating_funcs.get(fitem, []):
+            if symbol in self.free_variables.get(nested, set()):
+                return True
+            if self.is_free_variable_in_nested_func(nested, symbol):
+                return True
+        return False
+
+    def is_captured_by_nested_func(self, symbol: SymbolNode) -> bool:
+        """Does a binding need to be visible to a nested function?"""
+        return symbol in self.free_variables.get(
+            self.fn_info.fitem, set()
+        ) or self.is_free_variable_in_nested_func(self.fn_info.fitem, symbol)
+
+    def add_var_to_generator_frame(
+        self,
+        var: SymbolNode,
+        rtype: RType,
+        frame_reg: Value,
+        reassign: bool = False,
+        always_defined: bool = False,
+        keep_alive_on_completion: bool = False,
+    ) -> AssignmentTarget:
+        """Add a generator-owned source binding to the private generator frame."""
+        cls = self.fn_info.generator_class.ir
+        return self.add_var_to_class(
+            var,
+            rtype,
+            cls,
+            frame_reg,
+            reassign=reassign,
+            always_defined=always_defined,
+            keep_alive_on_completion=keep_alive_on_completion,
+            prefix=generator_frame_attribute_prefix(
+                cls.fullname, is_final_class=cls.is_final_class
+            ),
+        )
+
     def add_var_to_class(
         self,
         var: SymbolNode,
@@ -1696,6 +1820,7 @@ class IRBuilder:
             self.is_native_module_ref_expr(expr)
             and isinstance(expr.node, TypeInfo)
             and not self.is_synthetic_type(expr.node)
+            and not self.is_decorated_class(expr.node)
         ):
             assert expr.fullname
             return self.load_native_type_object(expr.fullname)
