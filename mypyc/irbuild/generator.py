@@ -13,7 +13,12 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from mypy.nodes import ARG_OPT, FuncDef, Var
-from mypyc.common import ENV_ATTR_NAME, GENERATOR_ATTRIBUTE_PREFIX, NEXT_LABEL_ATTR_NAME
+from mypyc.common import (
+    ENV_ATTR_NAME,
+    GENERATOR_ATTRIBUTE_PREFIX,
+    GENERATOR_HELPER_NAME,
+    NEXT_LABEL_ATTR_NAME,
+)
 from mypyc.ir.class_ir import ClassIR
 from mypyc.ir.func_ir import FuncDecl, FuncIR
 from mypyc.ir.ops import (
@@ -21,6 +26,7 @@ from mypyc.ir.ops import (
     BasicBlock,
     Branch,
     Call,
+    GetAttr,
     Goto,
     Integer,
     LoadErrorValue,
@@ -42,18 +48,17 @@ from mypyc.ir.rtypes import (
 from mypyc.irbuild.builder import IRBuilder, calculate_arg_defaults, gen_arg_defaults
 from mypyc.irbuild.context import FuncInfo
 from mypyc.irbuild.env_class import (
-    add_args_to_env,
+    add_generator_args,
     add_vars_to_env,
     finalize_env_class,
     load_env_registers,
-    load_outer_env,
     load_outer_envs,
     setup_func_for_recursive_call,
 )
 from mypyc.irbuild.nonlocalcontrol import ExceptNonlocalControl, gen_generator_func_cleanup
-from mypyc.irbuild.prepare import GENERATOR_HELPER_NAME
 from mypyc.irbuild.targets import AssignmentTargetAttr
 from mypyc.primitives.exc_ops import (
+    check_throw_args_op,
     error_catch_op,
     exc_matches_op,
     raise_exception_with_tb_op,
@@ -75,10 +80,11 @@ def gen_generator_func(
     if builder.fn_info.can_merge_generator_and_env_classes():
         gen = instantiate_generator_class(builder)
         builder.fn_info._curr_env_reg = gen
-        finalize_env_class(builder, prefix=GENERATOR_ATTRIBUTE_PREFIX)
+        env_reg = finalize_env_class(builder, add_args=False)
     else:
-        finalize_env_class(builder, prefix=GENERATOR_ATTRIBUTE_PREFIX)
+        env_reg = finalize_env_class(builder, add_args=False)
         gen = instantiate_generator_class(builder)
+    add_generator_args(builder, gen, env_reg, reassign=True)
     builder.add(Return(gen))
 
     args, _, blocks, ret_type, fn_info = builder.leave()
@@ -106,9 +112,7 @@ def gen_generator_func_body(builder: IRBuilder, fn_info: FuncInfo, func_reg: Val
         and top_level
         and top_level.add_nested_funcs_to_env
     ):
-        setup_func_for_recursive_call(
-            builder, fitem, builder.fn_info.generator_class, prefix=GENERATOR_ATTRIBUTE_PREFIX
-        )
+        setup_func_for_recursive_call(builder, fitem, builder.fn_info.generator_class)
     cleanup_on_error = BasicBlock()
     builder.builder.push_error_handler(cleanup_on_error)
     create_switch_for_generator_class(builder)
@@ -175,8 +179,8 @@ def setup_generator_class(builder: IRBuilder) -> ClassIR:
     else:
         generator_class_ir.attributes[ENV_ATTR_NAME] = RInstance(builder.fn_info.env_class)
         if not builder.fn_info.fitem.is_coroutine:
-            # The helper currently loads generator.__mypyc_env__ before terminal dispatch, so
-            # an exhausted generator still needs the link on subsequent __next__() calls.
+            # The helper loads generator.__mypyc_env__ before terminal dispatch, so an exhausted
+            # generator still needs the link on subsequent __next__() calls.
             # Coroutines can't be resumed after completion, so keeping the environment alive
             # there would just extend local lifetimes unnecessarily.
             generator_class_ir.attrs_to_keep_alive_on_completion.add(ENV_ATTR_NAME)
@@ -214,7 +218,7 @@ def add_raise_exception_blocks_to_generator_class(builder: IRBuilder, line: int)
     helper method for generator functions, and raises an exception if
     those flags are set.
     """
-    cls = builder.fn_info.generator_class
+    cls = builder.code_fn_info.generator_class
     assert cls.exc_regs is not None
     exc_type, exc_val, exc_tb = cls.exc_regs
 
@@ -329,6 +333,13 @@ def add_throw_to_generator_class(builder: IRBuilder, fn_info: FuncInfo, fn_decl:
         builder.assign_if_null(val, lambda: none_reg, fn_info.fitem.line)
         builder.assign_if_null(tb, lambda: none_reg, fn_info.fitem.line)
 
+        # Reject invalid arguments before resuming the generator.
+        builder.call_c(
+            check_throw_args_op,
+            [builder.read(typ), builder.read(val), builder.read(tb)],
+            fn_info.fitem.line,
+        )
+
         # Call the helper function using the arguments passed in, and return that result.
         result = builder.add(
             Call(
@@ -432,10 +443,6 @@ def setup_env_for_generator_class(builder: IRBuilder) -> None:
     cls.stop_iter_value_reg = stop_iter_value_arg
 
     cls.self_reg = builder.read(self_target, fitem.line)
-    if builder.fn_info.can_merge_generator_and_env_classes():
-        cls.curr_env_reg = cls.self_reg
-    else:
-        cls.curr_env_reg = load_outer_env(builder, cls.self_reg, builder.symtables[-1])
 
     # The continuation label identifies where execution resumes when the generator is next
     # advanced. Only the serialized generator helper accesses it, so keep it on the private
@@ -445,11 +452,13 @@ def setup_env_for_generator_class(builder: IRBuilder) -> None:
     next_label_target = AssignmentTargetAttr(cls.self_reg, NEXT_LABEL_ATTR_NAME)
     cls.next_label_target = builder.add_target(Var(NEXT_LABEL_ATTR_NAME), next_label_target)
 
-    # Add arguments from the original generator function to the
-    # environment of the generator class.
-    add_args_to_env(
-        builder, local=False, base=cls, reassign=False, prefix=GENERATOR_ATTRIBUTE_PREFIX
-    )
+    if builder.fn_info.can_merge_generator_and_env_classes():
+        cls.curr_env_reg = cls.self_reg
+    else:
+        cls.curr_env_reg = builder.add(GetAttr(cls.self_reg, ENV_ATTR_NAME, fitem.line))
+
+    # Add arguments from the original generator function to their selected storage objects.
+    add_generator_args(builder, cls.self_reg, cls.curr_env_reg, reassign=False)
 
     # Set the next label register for the generator class.
     cls.next_label_reg = builder.read(cls.next_label_target, fitem.line)
